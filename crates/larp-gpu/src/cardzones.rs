@@ -951,7 +951,7 @@ pub(crate) fn report() {
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(700).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -969,6 +969,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    crate::rt::copies_line(frames);
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1000,6 +1001,18 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
     }))
 }
 
+/// Program names the shaders' containers carry, by hash, with the sums on.
+static CONTAINER_NAMES: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Keeps the name `container` carries for [`program`], with the sums on.
+pub(crate) fn note_name(hash: &str, container: &[u8]) {
+    if times()
+        && let Some(name) = crate::cullfirst::program_name(container)
+    {
+        CONTAINER_NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(hash.to_owned(), name.to_owned());
+    }
+}
+
 /// A program's name in a mark: the name the names file gives its hash
 /// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
 /// else its stage and hash. With the sums on, the stage and hash follow a
@@ -1017,6 +1030,11 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             })
             .collect()
     });
+    if times()
+        && let Some(name) = CONTAINER_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(hash)
+    {
+        return Cow::Owned(format!("{name} [{stage} {hash}]"));
+    }
     match names.get(hash) {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),

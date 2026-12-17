@@ -527,7 +527,20 @@ mod copy_span_tests {
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
+/// Since the last frame line: waits of the copy queue for tile mappings.
+static TILE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn copy_line(frames: f64) {
+    if crate::cardzones::times() {
+        let s = crate::sparse::SENDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+        let p = crate::poolheap::SENDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+        let w = TILE_WAITS.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!(
+            "tile mappings per frame: positions {:.2}, structures {:.2}, geometry {:.2}, to NULL {:.2}; sends to the graphics queue \
+             {:.2}, to the copy queue {:.2} ({:.2} of chunks emptied before); the pool's sends {:.2} of {:.2}; the copy queue waited {w:.2}",
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], p[0], p[1],
+        );
+    }
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
@@ -537,7 +550,7 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    tracing::debug!(
+    tracing::info!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
@@ -10819,6 +10832,22 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
+    /// New tile mappings of the pieces' buffers on the copy queue, ahead of the
+    /// copies into them (`crate::sparse`, `VODKA_TILES_ON_COPY`). `again`: a
+    /// chunk among them was mapped to NULL on the graphics queue before, so the
+    /// copy queue goes behind that first. The graphics queue goes behind the
+    /// mappings at once, every other submission by [`Host::behind_copies`].
+    /// Under the submission lock.
+    pub(crate) fn tiles_copy_send(&self, again: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        if again {
+            self.geometry_tiles_sent();
+            self.copies_behind_tiles();
+        }
+        crate::submitzones::host(|| send(&self.copy_queue));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// A send updated tile mappings of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
@@ -10852,6 +10881,7 @@ impl Host {
         if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
             return;
         }
+        TILE_WAITS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
@@ -17074,15 +17104,22 @@ impl Host {
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
+        // A size off 64 KiB is a packed copy's (`crate::ownedslab::place_packed`).
+        let packed = placement.is_some_and(|(_, at)| at % (1 << 16) != 0 || size % (1 << 16) != 0);
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: if packed { crate::ownedslab::TIGHT } else { 0 },
             Width: size.max(1),
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: if packed {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAGS(crate::ownedslab::TIGHT_FLAG)
+            } else {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            },
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;

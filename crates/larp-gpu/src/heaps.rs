@@ -81,6 +81,21 @@ const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
 const FIXED_TILE_HEAP: u64 = 4 << 20;
 
+/// 4 GB experiment: `VODKA_TILE_HEAP_MB=1` or `2` makes those heaps that small, so that less
+/// stays empty between pieces that never move. Else [`FIXED_TILE_HEAP`].
+fn tile_heap() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let size = match std::env::var("VODKA_TILE_HEAP_MB").as_deref().map(str::trim) {
+            Ok("1") => 1 << 20,
+            Ok("2") => 2 << 20,
+            _ => FIXED_TILE_HEAP,
+        };
+        tracing::info!(mb = size >> 20, "4 GB experiment: VODKA_TILE_HEAP_MB");
+        size
+    })
+}
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -146,7 +161,7 @@ fn card_heap_override(raw: &str) -> Option<u64> {
 
 fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<u64>) -> u64 {
     match kind {
-        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::CardTilesFixed => tile_heap(),
         Kind::Card => card.unwrap_or_else(automatic),
         Kind::Upload | Kind::ReadBack | Kind::Shared => automatic(),
     }
@@ -242,6 +257,33 @@ static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For `crate::hostmem::mem_list`: each kind's heaps, and how full they are.
+pub(crate) fn mem_list() {
+    let figures: Vec<(usize, u64, u64, u64, [u64; 4])> = {
+        let pools = pools();
+        pools
+            .iter()
+            .enumerate()
+            .map(|(kind, p)| {
+                let (mut count, mut bytes, mut free, mut by) = (0, 0, 0, [0; 4]);
+                for h in p.heaps.iter().flatten() {
+                    count += 1;
+                    bytes += h.size;
+                    free += h.free_bytes;
+                    // Empty, over half empty, under half empty, full.
+                    by[if h.empty() { 0 } else if h.free_bytes * 2 > h.size { 1 } else if h.free_bytes > 0 { 2 } else { 3 }] += 1;
+                }
+                (kind, count, bytes, free, by)
+            })
+            .collect()
+    };
+    for (kind, count, bytes, free, by) in figures {
+        let kind = ["card", "upload", "read back", "shared", "card tiles"][kind];
+        tracing::info!(kind, count, mb = bytes >> 20, empty_mb = free >> 20,
+            heaps_empty = by[0], mostly_empty = by[1], mostly_full = by[2], full = by[3], "mem list: heaps");
+    }
+}
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1215,7 +1257,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// rest as asked.
 fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= tile_heap() => {
             Kind::CardTilesFixed
         }
         kind => kind,

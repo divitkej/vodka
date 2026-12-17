@@ -191,7 +191,87 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
+    if mem_list_on() && bytes < 1 << 20 && matches!(place_of(heap), Place::Card) {
+        // Made, not alive: an upper bound on what packing the small ones could save.
+        let kind = usize::from(desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+        SMALL[kind][0].fetch_add(1, Ordering::Relaxed);
+        SMALL[kind][1].fetch_add(bytes, Ordering::Relaxed);
+    }
+    if mem_list_on() && bytes >= 1 << 20 {
+        let shape = Shape {
+            pool: pool as usize,
+            place: place_of(heap) as usize,
+            width: desc.Width,
+            height: desc.Height,
+            layers: desc.DepthOrArraySize,
+            mips: desc.MipLevels,
+            format: desc.Format.0,
+            flags: desc.Flags.0,
+        };
+        let mut shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+        let held = shapes.entry(shape).or_default();
+        held[0] += 1;
+        held[1] += bytes;
+        drop(shapes);
+        tag_shaped(resource, pool, place_of(heap), bytes, Some(shape));
+        return;
+    }
     tag(resource, pool, place_of(heap), bytes);
+}
+
+/// What a committed resource is, for [`mem_list`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Shape {
+    pool: usize,
+    place: usize,
+    width: u64,
+    height: u32,
+    layers: u16,
+    mips: u16,
+    format: i32,
+    flags: i32,
+}
+
+/// Committed resources of 1 MiB or more alive: how many and their bytes.
+static SHAPES: std::sync::Mutex<std::collections::BTreeMap<Shape, [u64; 2]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// 4 GB experiment: `VODKA_MEM_LIST=1` lists the card's largest committed
+/// resources and where the layer's heaps are empty.
+pub(crate) fn mem_list_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_MEM_LIST").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Committed card resources under 1 MiB made since the start, buffers then textures: count, bytes.
+static SMALL: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// The listing's lines ([`mem_list_on`]).
+pub(crate) fn mem_list() {
+    if !mem_list_on() {
+        return;
+    }
+    let mut rows: Vec<(Shape, [u64; 2])> = {
+        let shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+        shapes.iter().filter(|(s, _)| s.place == Place::Card as usize).map(|(s, held)| (*s, *held)).collect()
+    };
+    rows.sort_unstable_by_key(|(_, held)| std::cmp::Reverse(held[1]));
+    for (s, [count, bytes]) in rows.into_iter().take(60) {
+        tracing::info!(
+            pool = POOLS[s.pool].name(), count, mb = bytes >> 20, width = s.width, height = s.height,
+            layers = s.layers, mips = s.mips, format = s.format, flags = s.flags, "mem list: resource"
+        );
+    }
+    let small = |k: usize, i: usize| SMALL[k][i].load(Ordering::Relaxed);
+    tracing::info!(
+        buffers = small(0, 0), buffers_mb = small(0, 1) >> 20, textures = small(1, 0),
+        textures_mb = small(1, 1) >> 20, "mem list: committed under 1 MB, made since the start"
+    );
+    crate::resource::twins_list();
+    crate::heaps::mem_list();
+    if let Some([all, taken]) = crate::texheap::bytes() {
+        tracing::info!(all_mb = all >> 20, empty_mb = all.saturating_sub(taken) >> 20, "mem list: streamed texture heaps");
+    }
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -228,7 +308,12 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    tag_shaped(object, pool, place, bytes, None);
+}
+
+/// [`tag`], with what the object is for [`mem_list`].
+fn tag_shaped(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, shape: Option<Shape>) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, shape }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -254,6 +339,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    shape: Option<Shape>,
 }
 
 #[repr(C)]
@@ -297,6 +383,16 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if let Some(shape) = tag.shape {
+                let mut shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(held) = shapes.get_mut(&shape) {
+                    held[0] = held[0].saturating_sub(1);
+                    held[1] = held[1].saturating_sub(tag.bytes);
+                    if held[0] == 0 {
+                        shapes.remove(&shape);
+                    }
+                }
+            }
         }
         left
     }

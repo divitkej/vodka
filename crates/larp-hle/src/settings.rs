@@ -1085,8 +1085,10 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
+                let (w, h) = larp_game::settings::listed_ui_plane();
+                let (w, h) = (f64::from(w), f64::from(h));
+                write(block, 0x63C, Kind::U32, w);
+                write(block, 0x640, Kind::U32, h);
             }
         }
     }

@@ -1,5 +1,7 @@
 # VODKA
 
+> **Modified, experimental version for 4 GB laptop graphics cards (December 2026).** Not an official VODKA release, and it has a known crash. See [docs/4GB.md](docs/4GB.md) for what changed. The original project is [skuza-oss/vodka](https://github.com/skuza-oss/vodka).
+
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.

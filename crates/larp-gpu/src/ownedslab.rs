@@ -75,6 +75,72 @@ pub(crate) struct Placed {
     bytes: u64,
 }
 
+impl Placed {
+    /// The bytes the copy's buffer has.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// A tightly aligned buffer's placement: the most D3D12 asks for a buffer,
+/// and what a constant view needs.
+pub(crate) const TIGHT: u64 = 256;
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (not in this `windows` version).
+pub(crate) const TIGHT_FLAG: i32 = 0x400;
+
+/// 4 GB experiment: `VODKA_TIGHT=1` places the card's small copies on 256
+/// bytes, not 64 KiB, where the device can
+/// (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`). Off by default.
+pub(crate) fn tight() -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_FEATURE;
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*WANTED.get_or_init(|| std::env::var("VODKA_TIGHT").is_ok_and(|v| v.trim() == "1")) {
+        return false;
+    }
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    *ON.get_or_init(|| {
+        let mut tier = 0i32;
+        // SAFETY: the feature's data is one 32-bit tier.
+        let asked = unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE(54), (&raw mut tier).cast(), 4) };
+        let on = asked.is_ok() && tier >= 1;
+        tracing::info!(on, tier, error = ?asked.err(), "4 GB experiment: VODKA_TIGHT, small copies packed on 256 bytes");
+        on
+    })
+}
+
+/// A fresh range for a card copy of `len` bytes, on [`TIGHT`] where
+/// [`tight`], else on 64 KiB: [`Placed::bytes`] is the buffer's size.
+pub(crate) fn place_packed(len: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !tight() {
+        return place(len.next_multiple_of(ALIGN));
+    }
+    if !enabled() {
+        return None;
+    }
+    let out = SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_on(len, TIGHT, || make(false));
+    drop(out.gone);
+    out.placed
+}
+
+/// [`shadow_buffer`] in the card's memory for a copy of `len` bytes, packed
+/// ([`place_packed`]). `None` where [`tight`] is not on.
+pub(crate) fn packed_buffer(len: u64) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
+    if !tight() || len == 0 || len > LARGEST {
+        return None;
+    }
+    let (heap, offset, placed) = place_packed(len)?;
+    let buffer = crate::host::host()?.owned_title_buffer(placed.bytes(), Some((&heap, offset)))?;
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    crate::host::note_buffer("unordered access", &buffer, placed.bytes());
+    Some((buffer, placed))
+}
+
 impl Drop for Placed {
     fn drop(&mut self) {
         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
@@ -84,9 +150,15 @@ impl Drop for Placed {
 /// Where in a heap whose next free offset is `next` a buffer of `size`
 /// bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
+#[cfg(test)]
 fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
+    fit_on(next, size, ALIGN)
+}
+
+/// [`fit`], on multiples of `align`.
+fn fit_on(next: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    let at = next.checked_next_multiple_of(align)?;
+    let end = at.checked_add(size.checked_next_multiple_of(align)?)?;
     (end <= HEAP).then_some((at, end))
 }
 
@@ -131,14 +203,19 @@ impl<H: Clone> Slabs<H> {
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
     fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        self.place_on(size, ALIGN, make)
+    }
+
+    /// [`Slabs::place_with_gone`], on multiples of `align`.
+    fn place_on(&mut self, size: u64, align: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
         }
-        let bytes = size.next_multiple_of(ALIGN);
+        let bytes = size.next_multiple_of(align);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_on(n.next, bytes, align)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -155,7 +232,7 @@ impl<H: Clone> Slabs<H> {
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return out;
         }
-        let Some((at, end)) = fit(0, bytes) else { return out };
+        let Some((at, end)) = fit_on(0, bytes, align) else { return out };
         let Some(heap) = make() else { return out };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });

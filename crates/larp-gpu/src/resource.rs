@@ -385,7 +385,6 @@ pub(crate) struct Twin {
     /// [`twin_plane_resource`]) since they were made: what shaders write a
     /// twin through. For the memory line ([`census`]): twins made with
     /// their depth texture that nothing ever asked for.
-    #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
@@ -415,7 +414,6 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -434,7 +432,6 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
-    #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -507,6 +504,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::cardmem::raise_target(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -566,6 +564,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::cardmem::raise_target(&host.device, &texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -575,13 +574,44 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
-        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-    }))
+    });
+    if crate::hostmem::mem_list_on() {
+        let mut all = LISTED_TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|t| t.strong_count() > 0);
+        all.push(std::sync::Arc::downgrade(&twin));
+    }
+    Some(twin)
+}
+
+/// The twins alive, for [`twins_list`] alone.
+static LISTED_TWINS: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
+
+/// `VODKA_MEM_LIST`: the depth textures' twins, those anything ever asked for and those nothing did.
+pub(crate) fn twins_list() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut sums = [[0u64; 2]; 4];
+    for t in LISTED_TWINS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade) {
+        let mut add = |at: usize, asked: bool, bytes: u64| {
+            let cell = &mut sums[at + usize::from(asked)];
+            cell[0] += 1;
+            cell[1] += bytes;
+        };
+        add(0, t.asked[0].load(Relaxed), t.colour.bytes as u64);
+        if let Some(p) = &t.plane {
+            add(2, t.asked[1].load(Relaxed), p.bytes as u64);
+        }
+    }
+    let mb = |i: usize| sums[i][1] >> 20;
+    tracing::info!(
+        never_used = sums[0][0], never_used_mb = mb(0), used = sums[1][0], used_mb = mb(1),
+        planes_never_used = sums[2][0], planes_never_used_mb = mb(2), planes_used = sums[3][0], planes_used_mb = mb(3),
+        "mem list: depth twins"
+    );
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -2464,6 +2494,9 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+                    crate::cardmem::raise_target(&host.device, &t);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

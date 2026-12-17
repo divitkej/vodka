@@ -550,6 +550,19 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    let [uploaded, uploaded_bytes] = crate::shadow::uploaded_copies();
+    let [owned, owned_bytes, _] = crate::shadow::owned_copies();
+    tracing::info!(
+        uploaded,
+        uploaded_mb = mb(uploaded_bytes),
+        uploaded_on_host = uploaded_on_host(),
+        owned,
+        owned_mb = mb(owned_bytes),
+        targets_raised = TARGETS_RAISED.load(Relaxed),
+        "card memory copies"
+    );
+    crate::shadow::copies_list();
+    crate::hostmem::mem_list();
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
 }
@@ -571,6 +584,53 @@ pub fn texture_drop_status() -> String {
         String::new()
     } else {
         "not in effect: the title's band choice is not the layer's on this build".to_owned()
+    }
+}
+
+/// A local experiment's switch for cards far under what the title wants
+/// (4 GB): off unless `var` is `1`.
+fn opt_in(cell: &std::sync::OnceLock<bool>, var: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var(var).is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "4 GB experiment: {var}");
+        on
+    })
+}
+
+/// `VODKA_UPLOADED_HOST=1`: the copies of buffer objects the CPU writes and
+/// the GPU only reads (`crate::bufobj`) are made in the PC's memory, not the
+/// card's. Shaders then read them over the bus.
+pub(crate) fn uploaded_on_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    opt_in(&ON, "VODKA_UPLOADED_HOST")
+}
+
+/// Committed targets raised by [`raise_target`] since the start.
+static TARGETS_RAISED: AtomicU64 = AtomicU64::new(0);
+
+/// `VODKA_TARGETS_HIGH=1`: a committed texture the GPU writes (a target,
+/// depth or unordered access) is kept at `D3D12_RESIDENCY_PRIORITY_HIGH`, as
+/// the alias pool's heaps are, so the system moves read-only data off the
+/// card before it. Committed resources only: a placed one has its heap's.
+pub(crate) fn raise_target(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_HIGH, ID3D12Device1, ID3D12Pageable};
+    use windows::core::Interface;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !opt_in(&ON, "VODKA_TARGETS_HIGH") {
+        return;
+    }
+    if let Ok(device) = device.cast::<ID3D12Device1>()
+        && let Ok(pageable) = texture.cast::<ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+        // SAFETY: one live committed resource and one matching priority.
+        if unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }.is_ok() {
+            TARGETS_RAISED.fetch_add(1, Relaxed);
+        }
     }
 }
 

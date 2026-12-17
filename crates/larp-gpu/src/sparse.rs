@@ -436,6 +436,22 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     }
 }
 
+/// `VODKA_TILES_ON_COPY=1`: a new chunk of the pieces' buffers is mapped on the copy queue, which
+/// is what first writes it. Mapped on the graphics queue, the copy waits for the frame before to
+/// end there and the next frame waits for the copy: the card stands still in between.
+fn on_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_TILES_ON_COPY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Chunks of live pieces' buffers mapped to NULL on the graphics queue since they were last
+/// mapped: mapping one again on the copy queue goes behind that.
+static EMPTIED: Mutex<BTreeSet<(u64, u32)>> = Mutex::new(BTreeSet::new());
+
+/// Since the last line: mappings by [`Class`], then mappings to NULL, sends of either to the
+/// graphics queue, sends to the copy queue, and of those the ones behind a mapping to NULL.
+pub(crate) static SENDS: [AtomicU64; CLASSES + 4] = [const { AtomicU64::new(0) }; CLASSES + 4];
+
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
 struct Op {
@@ -467,6 +483,8 @@ pub(crate) fn send(host: &crate::host::Host) {
         now
     };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+    let mut copy_maps: Vec<Op> = Vec::new();
+    let mut again = false;
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
     let mut idle_geometry = false;
@@ -474,6 +492,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
+        let mut emptied = EMPTIED.lock().unwrap_or_else(|e| e.into_inner());
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
@@ -482,9 +501,12 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
+            let copy = e.class == Class::Geometry && on_copy();
+            geometry |= e.class == Class::Geometry && !copy;
+            again |= copy && emptied.remove(&(id, c));
+            SENDS[e.class as usize].fetch_add(1, Ordering::Relaxed);
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
+            if copy { &mut copy_maps } else { &mut maps }.push(Op {
                 resource: e.resource.clone(),
                 tile: c * tiles,
                 tiles,
@@ -504,6 +526,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
             idle_geometry |= e.class == Class::Geometry;
+            if e.class == Class::Geometry && on_copy() {
+                emptied.insert((id, c));
+            }
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -514,6 +539,9 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            if !emptied.is_empty() {
+                emptied.retain(|&(of, _)| of != id);
+            }
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -532,6 +560,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             Ordering::Release,
         );
     }
+    SENDS[CLASSES].fetch_add(unmaps.len() as u64, Ordering::Relaxed);
+    SENDS[CLASSES + 1].fetch_add(u64::from(!unmaps.is_empty()) + u64::from(!maps.is_empty()), Ordering::Relaxed);
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
@@ -540,6 +570,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     if geometry || (idle_geometry && host.tiles_after_copies()) {
         host.geometry_tiles_sent();
+    }
+    if !copy_maps.is_empty() {
+        SENDS[CLASSES + 2].fetch_add(1, Ordering::Relaxed);
+        SENDS[CLASSES + 3].fetch_add(u64::from(again), Ordering::Relaxed);
+        host.tiles_copy_send(again, |queue| update(queue, &mut copy_maps));
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {

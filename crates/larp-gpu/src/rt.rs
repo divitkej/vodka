@@ -379,6 +379,10 @@ pub(crate) struct Range {
     array: bool,
     /// Its bytes' memory in a reserved pool ([`allocate`]); `None` in a whole one.
     span: Option<Span>,
+    /// Refits of the structure since this copy was made ([`refit_due`]).
+    refits: std::sync::atomic::AtomicU32,
+    /// Refits the title asked for since this copy was made ([`structure_every`]).
+    asked: std::sync::atomic::AtomicU32,
 }
 
 impl Drop for Range {
@@ -471,7 +475,7 @@ impl Pool {
             self.copy_bytes += len;
             self.triangles += triangles;
         }
-        Some(Range { at, len, triangles, array, span: None })
+        Some(Range { at, len, triangles, array, span: None, refits: Default::default(), asked: Default::default() })
     }
 
     /// `r`'s bytes free again, joined with the free ranges beside them.
@@ -490,6 +494,88 @@ impl Pool {
 }
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+/// `VODKA_RT_POS_EVERY=N` (1 to 64, default 1: every refit): a refit moves the
+/// vertices of a standing structure and keeps its triangles, so its copy of
+/// positions stays valid in shape and is only as old as its last write. With N
+/// above 1 a refit writes it once in N times. The structure itself is always
+/// refitted: rays hit the new shape, and only the shading that reads the
+/// hit triangle's corners sees the older ones.
+fn refit_every() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = std::env::var("VODKA_RT_POS_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (1..=64).contains(n))
+            // With structures left between refits ([`structure_every`]) a refit that does
+            // run always writes its positions: else light is worked out from corners of an
+            // older shape than the one the ray hit.
+            .filter(|_| structure_every() <= 1)
+            .unwrap_or(1);
+        tracing::info!(every, "4 GB experiment: VODKA_RT_POS_EVERY");
+        every
+    })
+}
+
+/// `VODKA_RT_REFIT_EVERY=N` (1 to 16, default 1: every refit): with N above 1
+/// a bottom level that stands is refitted once in N of the title's asks. In
+/// between rays hit its shape of the last refit, with that shape's positions;
+/// what the camera sees is drawn from the current vertices as ever. Counted by
+/// structure and not by frame, so one the title asks for every other frame
+/// still gets its turn.
+fn structure_every() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = std::env::var("VODKA_RT_REFIT_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .unwrap_or(1);
+        tracing::info!(every, "4 GB experiment: VODKA_RT_REFIT_EVERY");
+        every
+    })
+}
+
+/// Structures left as they were by [`structure_every`], since [`copies_line`]'s last.
+static STRUCTURES_LEFT: AtomicU64 = AtomicU64::new(0);
+/// Bottom-level updates whose source is another structure, which [`structure_every`] never
+/// leaves, since [`copies_line`]'s last.
+static STRUCTURES_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether refit `count` (from 0) of the copy at pool offset `at` writes it.
+/// The offset spreads the copies' turns over the frames.
+fn refit_due(every: u32, at: u64, count: u32) -> bool {
+    every <= 1 || (count.wrapping_add((at >> 4) as u32)) % every == 0
+}
+
+/// What [`copies_line`] says, since its last: copies and triangles written by
+/// refits, builds and rehydrates, then those refits left as they were.
+static KINDS: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+/// Bytes of vertices and indices the builds read, by where their copy is:
+/// the GPU's own memory, the fed heap, buffer objects, other.
+static READ_FROM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn count_kind(kind: usize, triangles: u64) {
+    KINDS[kind][0].fetch_add(1, Ordering::Relaxed);
+    KINDS[kind][1].fetch_add(triangles, Ordering::Relaxed);
+}
+
+/// Behind the card's times (`LARP_CARD_TIMES`): the copies of positions.
+pub(crate) fn copies_line(frames: f64) {
+    let k: Vec<f64> = KINDS.iter().flatten().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let m: Vec<f64> =
+        READ_FROM.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames / (1 << 20) as f64).collect();
+    let (used, alive) = ranges().as_ref().map_or((0, 0), |p| (p.used >> 20, p.copies));
+    tracing::info!(
+        "position copies per frame (copies, triangles): refits {:.1}, {:.0}; builds {:.1}, {:.0}; rehydrates {:.1}, \
+         {:.0}; refits left {:.1}, {:.0}; build inputs MB: own {:.1}, fed {:.1}, objects {:.1}, other {:.1}; pool \
+         used_mb={used} copies={alive}; structures left as they were {:.1}, updated from another {:.1}",
+        k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], m[0], m[1], m[2], m[3],
+        STRUCTURES_LEFT.swap(0, Ordering::Relaxed) as f64 / frames,
+        STRUCTURES_MOVED.swap(0, Ordering::Relaxed) as f64 / frames
+    );
+}
 
 /// The pool's ranges (taken inside [`map`]'s lock where both are held, never the reverse; the
 /// reserved pool's lock, `crate::sparse`, is taken after this one, never before).
@@ -3106,15 +3192,38 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // In particular a Radeon compaction-flag mismatch promotes the
             // refit to a full build. Place an oversized BLAS in a slab now,
             // while it is safe to consult the title's allocation table.
+            // An update from another structure gives this one a shape it never had: never left.
+            let moved = structure_every() > 1
+                && job.flags & PERFORM_UPDATE != 0
+                && !job.top
+                && read::<u64>(d + 0x20).is_none_or(|source| source != 0 && source != dest);
+            if moved {
+                STRUCTURES_MOVED.fetch_add(1, Ordering::Relaxed);
+            }
             let standing = if job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
                     let flags = resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
-                    (flags & PERFORM_UPDATE != 0).then_some(s.size)
+                    // Only a bottom level whose compacted size the title does not ask
+                    // for here: nothing then waits for this call's answer.
+                    let leave = structure_every() > 1
+                        && flags & PERFORM_UPDATE != 0
+                        && !moved
+                        && !job.top
+                        && job.posts.is_empty()
+                        && s.range.as_ref().is_some_and(|r| {
+                            !refit_due(structure_every(), r.at, r.asked.fetch_add(1, Ordering::Relaxed))
+                        });
+                    (flags & PERFORM_UPDATE != 0).then_some((s.size, leave))
                 })
             } else {
                 None
             };
+            if standing.is_some_and(|(_, leave)| leave) {
+                STRUCTURES_LEFT.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let standing = standing.map(|(size, _)| size);
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
                 None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
@@ -4167,6 +4276,8 @@ fn geometry(
             return Err(Refusal::NoCopy);
         }
         let gpu = c.gpu(at);
+        let place = if c.owned() { 0 } else if c.fed() { 1 } else if c.uploaded() { 2 } else { 3 };
+        READ_FROM[place].fetch_add(len, Ordering::Relaxed);
         copies.push((c, at, len));
         Ok(gpu)
     };
@@ -4698,6 +4809,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // top level built before keeps the range it was built with, so a structure built
             // in place whose copy moved is read through its old copy until the next top-level
             // build: positions of before, bounded by that copy's own counts.
+            // Whether this call must write the copy (a new range always).
+            let mut due = true;
             let range = if job.top {
                 job.array.clone()
             } else {
@@ -4710,6 +4823,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                    due = !updating
+                        || refit_due(refit_every(), own.at, own.refits.fetch_add(1, Ordering::Relaxed));
                     Some(own)
                 } else {
                     allocate(len, triangles, false)
@@ -4725,7 +4840,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if !job.top
                 && let Some(r) = &range
             {
-                writes.push((k, r.clone()));
+                let kind = match (due, rehydrate, updating) {
+                    (false, ..) => 3,
+                    (_, true, _) => 2,
+                    (_, _, true) => 0,
+                    _ => 1,
+                };
+                count_kind(kind, copy_len(&job.geometries).1);
+                if due {
+                    writes.push((k, r.clone()));
+                }
             }
             if scratch.is_err() {
                 scratch_len += need.max(1).next_multiple_of(256);
@@ -7053,6 +7177,21 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
         }
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod refit_copy_tests {
+    use super::refit_due;
+
+    #[test]
+    fn every_refit_writes_by_default_and_once_in_n_otherwise() {
+        assert!((0..8).all(|c| refit_due(1, 0x40, c)));
+        for at in [0u64, 0x10, 0x20, 0x1230] {
+            for start in 0..5u32 {
+                assert_eq!((start..start + 4).filter(|&c| refit_due(4, at, c)).count(), 1);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

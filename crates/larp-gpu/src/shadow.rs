@@ -169,6 +169,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Placed in the alias pool's heap, so no memory of its own (4 GB listing).
+    in_pool: bool,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1901,6 +1903,67 @@ pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
     out
 }
 
+/// 4 GB experiment: `VODKA_COPIES_LIST=1` lists what the card's copies of
+/// title memory are and when a list last used each.
+pub(crate) fn copies_list_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VODKA_COPIES_LIST").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The listing's lines ([`copies_list_on`]). Read only.
+pub(crate) fn copies_list() {
+    if !copies_list_on() {
+        return;
+    }
+    struct Row { kind: &'static str, start: u64, len: u64, bytes: u64, idle_s: u64 }
+    let now = crate::host::moment() & 0xffff_ffff;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    let mut add = |s: &Arc<Shadow>| {
+        if !s.owned || s.pieces || !seen.insert(Arc::as_ptr(s) as usize) {
+            return;
+        }
+        let kind = if s.fed { "fed heap" }
+            else if s.in_pool { "in alias pool" }
+            else if s.uploaded.is_some() { "cpu-written object" }
+            else if s.taken { "gpu buffer" }
+            else if s.window { "window" }
+            else { "other gpu memory" };
+        let idle_s = now.saturating_sub(s.used.load(Ordering::Relaxed) & 0xffff_ffff) / 10;
+        rows.push(Row { kind, start: s.start, len: s.len, bytes: s.slab.as_ref().map_or(s.len.next_multiple_of(1 << 16), |p| p.bytes()), idle_s });
+    };
+    for entry in buffers().values() {
+        if let Some(s) = &entry.shadow {
+            add(s);
+        }
+    }
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        add(s);
+    }
+    // Per kind: how many, bytes, the bytes rounding to 64 KiB adds, and the
+    // bytes no list used for 5, 20 and 60 s.
+    let mut kinds: BTreeMap<&'static str, [u64; 6]> = BTreeMap::new();
+    for r in &rows {
+        let k = kinds.entry(r.kind).or_default();
+        k[0] += 1;
+        k[1] += r.bytes;
+        k[2] += r.bytes - r.len;
+        for (i, s) in [5, 20, 60].into_iter().enumerate() {
+            if r.idle_s >= s {
+                k[3 + i] += r.bytes;
+            }
+        }
+    }
+    for (kind, [count, bytes, padding, idle5, idle20, idle60]) in kinds {
+        tracing::info!(kind, count, mb = bytes >> 20, padding_mb = padding >> 20,
+            idle5_mb = idle5 >> 20, idle20_mb = idle20 >> 20, idle60_mb = idle60 >> 20, "copies list: kind");
+    }
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.bytes));
+    for r in rows.iter().take(40) {
+        tracing::info!(kind = r.kind, start = format_args!("{:#x}", r.start), kb = r.bytes >> 10, idle_s = r.idle_s, "copies list: largest");
+    }
+}
+
 /// Of them, copies of taken buffers of the write-combined heap
 /// ([`Shadow::taken`]): how many, and their buffers' bytes in the card's
 /// memory.
@@ -2209,7 +2272,11 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
     /// has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = match &self.slab {
+            Some(placed) if self.owned => placed.bytes(),
+            _ if self.owned => self.len.next_multiple_of(1 << 16),
+            _ => self.len,
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2229,7 +2296,7 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || copies_list_on() {
             crate::host::note_used(&self.used);
         }
     }
@@ -2317,6 +2384,9 @@ impl Shadow {
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
+        if copies_list_on() {
+            crate::host::note_used(&self.used);
+        }
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
@@ -2431,6 +2501,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            in_pool: false,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2489,10 +2560,11 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
+        let in_pool = pooled.is_some();
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let (heap, offset, placed) = crate::ownedslab::place_packed(len)?;
             let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
+                .owned_title_buffer(placed.bytes(), Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
             slab = Some(placed);
             Some(buffer)
@@ -2509,6 +2581,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.in_pool = in_pool;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2700,8 +2773,15 @@ impl Shadow {
         };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
+            None => match (!crate::cardmem::uploaded_on_host())
+                .then(|| crate::ownedslab::packed_buffer(len))
+                .flatten()
+                .or_else(|| crate::ownedslab::shadow_buffer(size, crate::cardmem::uploaded_on_host()))
+            {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
+                None if crate::cardmem::uploaded_on_host() => {
+                    (host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?.0, None, None)
+                }
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
         };

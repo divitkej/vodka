@@ -410,6 +410,8 @@ struct Mapping {
 unsafe impl Send for Mapping {}
 
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
+/// Since the last line: sends of mappings, and the copies they mapped.
+pub(crate) static SENDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
 
 /// The heap tiles `tiles` names, as ranges of tiles next to each other.
@@ -456,6 +458,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     if mappings.is_empty() {
         return;
     }
+    SENDS[0].fetch_add(1, Relaxed);
+    SENDS[1].fetch_add(mappings.len() as u64, Relaxed);
     host.tiles_send(false, |queue| {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];

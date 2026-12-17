@@ -191,6 +191,18 @@ pub fn title_lists(width: u32, height: u32) -> bool {
     TITLE_SIZES.contains(&(width, height))
 }
 
+/// The UI plane for an output the title lists: 3840x2160, or what `VODKA_UI_PLANE` says
+/// (`1920x1080` or `1280x720`). `larp_hle` gives the title this size and the back-buffer
+/// budget is made for it: the title breaks unless the two agree within 2 MiB.
+pub fn listed_ui_plane() -> (u32, u32) {
+    static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| match std::env::var("VODKA_UI_PLANE").as_deref().map(str::trim) {
+        Ok("1920x1080") => (1920, 1080),
+        Ok("1280x720") => (1280, 720),
+        _ => (3840, 2160),
+    })
+}
+
 /// The largest the title's UI plane (its second set of back buffers) gets
 /// for a `width` x `height` output, for the back-buffer budget: 3840x2160
 /// for the sizes it lists; for any other, the size `larp-ultrawide` lays
@@ -199,7 +211,7 @@ pub fn title_lists(width: u32, height: u32) -> bool {
 /// size while `larp_hle` keeps `uiResolution` at 3840x2160.
 pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
     if width == 0 || height == 0 || title_lists(width, height) {
-        return (3840, 2160);
+        return listed_ui_plane();
     }
     let (w, h) = (f64::from(width), f64::from(height));
     let mut k = (2160.0 / h)

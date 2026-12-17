@@ -254,6 +254,30 @@ fn lower_categories() {
     );
 }
 
+/// 4 GB experiment: `VODKA_POOL_MB=N` (1400 to 3900) lowers the native total pool itself, which
+/// [`lower_categories`] leaves alone. Off by default: too low a pool can leave loads the title
+/// needs (a map, the phone) retrying without end. Meant to cut the peak while the world loads,
+/// which passes what play holds by a gigabyte. Called where [`lower_categories`] is.
+fn cap_pool() {
+    let Some(asked) = std::env::var("VODKA_POOL_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| (1400..=3900).contains(mb))
+        .map(|mb| mb << 20)
+    else {
+        return;
+    };
+    let budget = title().budget as *mut u64;
+    // SAFETY: the title's counter, eight bytes in its mapped image; its init thread is in the
+    // pager's init and nothing is handed out yet.
+    let own = unsafe { budget.read_volatile() };
+    if own > asked {
+        // SAFETY: as above.
+        unsafe { budget.write_volatile(asked) };
+        tracing::info!("4 GB experiment: VODKA_POOL_MB: the native total pool from {} MB to {} MB", own >> 20, asked >> 20);
+    }
+}
+
 /// Lowers category targets without restricting the admission of required loads.
 /// Returns each category's old and new budget, or None for no reduction.
 ///
@@ -290,6 +314,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_categories();
+    cap_pool();
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -1602,6 +1627,68 @@ fn elastic_next(
     budget
 }
 
+/// 4 GB experiment: `VODKA_POOL_STRETCH_MB=N` (0 to 2500) lets a pool capped by `VODKA_POOL_MB`
+/// rise N MB over its cap for a few seconds while loads are refused ([`Breath`]), whatever the
+/// card holds: a capped pool that stays full leaves ground without its texture. Off (0) by default.
+fn stretch_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VODKA_POOL_STRETCH_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| *mb <= 2500)
+            .map_or(0, |mb| mb << 20)
+    })
+}
+
+/// Looks with refusals, less those without, that start a burst: a lone refusal does not.
+const BURST_REFUSED: u64 = 30;
+
+/// Seconds a burst of the stretch lasts (`VODKA_POOL_BURST_S`, 8) and the least between two
+/// (`VODKA_POOL_REST_S`, 30).
+fn breath() -> (u64, u64) {
+    static TIMES: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *TIMES.get_or_init(|| {
+        let of = |name, default| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|s| (1..=600).contains(s))
+                .unwrap_or(default)
+        };
+        (of("VODKA_POOL_BURST_S", 8), of("VODKA_POOL_REST_S", 30))
+    })
+}
+
+/// The capped pool's breathing. A pool held at one cap keeps what an area left behind and refuses
+/// the next one's ground, and a loading screen that needs more than the cap never ends; a cap that
+/// stays raised fills up and costs frames. So refusals that go on get `stretch` more room for a few
+/// seconds, then the cap goes back to `base`, under the pool's use too: that is what makes the
+/// title let go of what it no longer needs.
+#[derive(Clone, Copy, Default)]
+struct Breath {
+    /// When the present burst or rest began, ms.
+    since: u64,
+    burst: bool,
+    refused: u64,
+}
+
+impl Breath {
+    /// The budget at `now` ms, with `refused` refusals since the last look.
+    fn next(&mut self, now: u64, base: u64, top: u64, refused: u64, (burst_s, rest_s): (u64, u64)) -> u64 {
+        self.refused = if refused > 0 { self.refused + 1 } else { self.refused.saturating_sub(1) };
+        let lasted = now.saturating_sub(self.since);
+        if self.burst && lasted >= burst_s * 1000 {
+            *self = Breath { since: now, burst: false, refused: 0 };
+        } else if !self.burst && self.refused >= BURST_REFUSED && (self.since == 0 || lasted >= rest_s * 1000) {
+            *self = Breath { since: now.max(1), burst: true, refused: 0 };
+        }
+        if self.burst { top } else { base }
+    }
+}
+
+static BREATH: Mutex<Breath> = Mutex::new(Breath { since: 0, burst: false, refused: 0 });
+
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved.
@@ -1617,6 +1704,20 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let most = ELASTIC_MOST.load(Relaxed);
+    let stretch = stretch_most();
+    if stretch > 0 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let top = (base + stretch).min(most);
+        let next = BREATH.lock().unwrap_or_else(|e| e.into_inner()).next(now, base, top, refused, breath());
+        let (used, budget) = title_use();
+        if next == budget {
+            return None;
+        }
+        let moved = apply_elastic_step(&Locked::take(), |_, _| next);
+        tracing::info!("4 GB experiment: the capped pool moves to {} MB ({} MB in use, card {} MB)", next >> 20, used >> 20, card >> 20);
+        return moved;
+    }
     let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let (used, budget) = title_use();
     if next(used, budget) == budget {
@@ -1767,6 +1868,34 @@ mod tests {
             assert_eq!(apply_elastic_step(t, step), Some(base));
             assert_eq!(t.budget(), base);
         });
+    }
+
+    #[test]
+    fn a_capped_pool_breathes_while_loads_are_refused() {
+        const MB: u64 = 1 << 20;
+        let (base, top) = (2000 * MB, 2200 * MB);
+        let mut b = Breath::default();
+        let mut now = 1000;
+        let mut run = |b: &mut Breath, ms: u64, refused: u64| {
+            let mut raised = 0;
+            for _ in 0..ms / 50 {
+                now += 50;
+                raised += u64::from(b.next(now, base, top, refused, (8, 30)) == top);
+            }
+            raised * 50
+        };
+        // Nothing refused, or a lone refusal: the cap stays.
+        assert_eq!(run(&mut b, 60_000, 0), 0);
+        assert_eq!(run(&mut b, 50, 9), 0);
+        assert_eq!(run(&mut b, 5_000, 0), 0);
+        // Refused on and on (a full pool, a loading screen that cannot end): up for 8 s, then
+        // back for 30 s, and up again.
+        assert_eq!(run(&mut b, 1_450, 9), 0);
+        assert_eq!(run(&mut b, 8_000, 9), 8_000);
+        assert_eq!(run(&mut b, 30_000, 9), 0);
+        assert_eq!(run(&mut b, 8_000, 9), 8_000);
+        // The refusals over: back to the cap, and it stays there.
+        assert_eq!(run(&mut b, 120_000, 0), 0);
     }
 
     #[test]
